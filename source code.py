@@ -1,767 +1,952 @@
+import os, sys, gc, random, warnings
+os.environ['PYTHONHASHSEED'] = '42'
+import numpy as np
+np.random.seed(42)
+random.seed(42)
+warnings.filterwarnings('ignore')
 
-import sys
+import subprocess
+def _pip(*pkgs):
+    subprocess.check_call(
+        [sys.executable, '-m', 'pip', 'install', '-q', *pkgs])
+
 try:
     import pyreadstat
-except ModuleNotFoundError:
-    import subprocess
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "pyreadstat"])
-    import pyreadstat
+except ImportError:
+    _pip('pyreadstat'); import pyreadstat
+
+try:
+    import geopandas as gpd
+except ImportError:
+    _pip('geopandas'); import geopandas as gpd
+
+try:
+    import folium
+except ImportError:
+    _pip('folium'); import folium
+
+try:
+    from minisom import MiniSom
+except ImportError:
+    _pip('minisom'); from minisom import MiniSom
 
 import pandas as pd
-import numpy as np
+from pathlib import Path
+from scipy import sparse
+from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import KMeans
+from sklearn.metrics import (silhouette_score, davies_bouldin_score,
+                             calinski_harabasz_score, adjusted_rand_score)
+from sklearn.impute import SimpleImputer
+from sklearn.neighbors import BallTree
+from sklearn.metrics.pairwise import euclidean_distances
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-import matplotlib.gridspec as gridspec
-import seaborn as sns
-from minisom import MiniSom
-from sklearn.preprocessing import StandardScaler
-from sklearn.cluster import KMeans
-from sklearn.metrics import silhouette_score, davies_bouldin_score, calinski_harabasz_score
-from sklearn.impute import SimpleImputer
-import warnings
-warnings.filterwarnings('ignore')
+import matplotlib.patches as mpatches
+from matplotlib.colors import ListedColormap
+import matplotlib.colors as mcolors
 
-# ============================================================================
-# CONFIGURATION — ALL VERIFIED AGAINST DHS-7 v2 AND DHS-8 GUIDES
-# ============================================================================
-RANDOM_SEED   = 42
-N_CLUSTERS    = 12
-SOM_ROWS      = 30
-SOM_COLS      = 20
-SOM_EPOCHS    = 5000
-SOM_SIGMA     = 3.0       
-SOM_LR        = 0.5
+print("✓ All packages loaded.\n")
 
-np.random.seed(RANDOM_SEED)
+BASE = Path('')
 
-DIVISION_NAMES = {
-    1: 'Barisal', 2: 'Chittagong', 3: 'Dhaka',   4: 'Khulna',
-    5: 'Mymensingh', 6: 'Rajshahi', 7: 'Rangpur', 8: 'Sylhet'
+PATHS = {
+    2011: {
+        'ir' : BASE / 'BD_2011_DHS_05232026_1412_236689/BDIR61SV/BDIR61FL.SAV',
+        'hr' : BASE / 'BD_2011_DHS_05232026_1412_236689/BDHR61SV/BDHR61FL.SAV',
+        'shp': BASE / 'BD_2011_DHS_05232026_1412_236689/BDGE61FL/BDGE61FL.shp',
+    },
+    2014: {
+        'ir' : BASE / 'BD_2014_DHS_05232026_1412_236689/BDIR72SV/BDIR72FL.SAV',
+        'hr' : BASE / 'BD_2014_DHS_05232026_1412_236689/BDHR72SV/BDHR72FL.SAV',
+        'shp': BASE / 'BD_2014_DHS_05232026_1412_236689/BDGE71FL/BDGE71FL.shp',
+    },
+    2018: {
+        'ir' : BASE / 'BD_2017-18_DHS_05232026_1411_236689/BDIR7RSV/BDIR7RFL.SAV',
+        'hr' : BASE / 'BD_2017-18_DHS_05232026_1411_236689/BDHR7RSV/BDHR7RFL.SAV',
+        'shp': BASE / 'BD_2017-18_DHS_05232026_1411_236689/BDGE7SFL/BDGE7SFL.shp',
+    },
+    2022: {
+        'ir' : BASE / 'BD_2022_DHS_05232026_149_236689/BDIR81SV/BDIR81FL.SAV',
+        'hr' : BASE / 'BD_2022_DHS_05232026_149_236689/BDHR81SV/BDHR81FL.SAV',
+        'shp': BASE / 'BD_2022_DHS_05232026_149_236689/BDGE81FL/BDGE81FL.shp',
+    },
 }
-EDUCATION_LABELS = {0: 'No Education', 1: 'Primary', 2: 'Secondary', 3: 'Higher'}
-WEALTH_LABELS    = {1: 'Poorest', 2: 'Poorer', 3: 'Middle', 4: 'Richer', 5: 'Richest'}
 
+OUT_DIR = Path('/kaggle/working')
+FIG_DIR = OUT_DIR / 'figures'
+FIG_DIR.mkdir(parents=True, exist_ok=True)
 
-WATER_UNPROTECTED = [32, 42, 43, 96]
+IR_COLS = [
+    'v001', 'v002', 'v005',
+    'v012',
+    'v013',
+    'v024',
+    'v025',
+    'v106',
+    'v190',
+    'v201',
+    'v218',
+    'v312',
+    'v445',
+    'm14',
+]
+ANC_COLS = ['m14$1', 'm14_1', 'm14']
 
-# Toilet codes (DHS-7 p.2.22, DHS-8 p.16.5)
-TOILET_OPEN_DEF  = [31]           # open defecation / no facility
-TOILET_UNIMPROVED = [14, 23, 42, 43, 96]   # unimproved but some facility
-
-# Floor codes (DHS standard recode)
-# Natural (earth/sand/dung/palm/bamboo): 10-19
-# Rudimentary (rough wood): 20-29
-# Finished (parquet/vinyl/ceramic/cement): 30-39
-FLOOR_NATURAL_MAX = 19
-
-# 15 analysis variables (corrected)
-ANALYSIS_VARS = [
-    'v013',        # Age group (5-yr, ordinal 1-7)
-    'v025',        # Urban/rural (1=urban, 2=rural)
-    'v024',        # Division (1-8)
-    'v106',        # Education (0=none..3=higher)
-    'v190',        # Wealth quintile (ordinal 1-5)
-    'anc_visits',  # ANC visits (m14$1, DHS-8 last-2yr births)
-    'bmi',         # BMI (v445/100)
-    'parity',      # Children ever born (v201)
-    'wealth_score',# Wealth factor score (hv271 continuous) 
-    'no_facility', # Open defecation (hv205==31)        
-    'water_unprot',# Unprotected water (hv201∈[32,42,43,96])
-    'no_elec',     # No electricity (hv206==0)          
-    'nat_floor',   # Natural floor (hv213 in 10-19)     
-    'v312',        # Contraceptive method (current use)
-    'v218',        # Number of living children
+HR_COLS = [
+    'hv001', 'hv002',
+    'hv201',
+    'hv205',
+    'hv206',
+    'hv213',
+    'hv270',
+    'hv271',
 ]
 
-# Plot styling
-plt.rcParams.update({
-    'figure.dpi': 300, 'savefig.dpi': 300,
-    'font.size': 10, 'font.family': 'sans-serif',
-    'axes.labelsize': 11, 'axes.titlesize': 12,
-    'xtick.labelsize': 9, 'ytick.labelsize': 9,
-    'legend.fontsize': 9,
-})
+SOM_ROWS   = 30
+SOM_COLS   = 20
+SOM_EPOCHS = 5000
+SOM_SIGMA  = 3.0
+SOM_LR     = 0.5
+SOM_SEED   = 42
+N_CLUSTERS = 12
+N_BOOT     = 50
+N_PERM     = 999
 
-# ============================================================================
-# HELPER FUNCTIONS
-# ============================================================================
-def w_mean(series, weights):
-    mask = series.notna() & weights.notna() & (weights > 0)
-    if mask.sum() == 0:
-        return np.nan
-    return float(np.average(series[mask], weights=weights[mask]))
+DIVISION_NAMES = {
+    1:'Barisal', 2:'Chittagong', 3:'Dhaka',    4:'Khulna',
+    5:'Mymensingh', 6:'Rajshahi', 7:'Rangpur', 8:'Sylhet',
+}
+WAVE_LABEL = {2011:'2011', 2014:'2014', 2018:'2017–18', 2022:'2022'}
 
-def w_pct(bool_series, weights):
-    d = float(weights.sum())
-    return np.nan if d == 0 else 100.0 * float(weights[bool_series].sum()) / d
+WATER_UNPROT      = [32, 42, 43, 96]
+TOILET_OPEN_DEF   = [31]
+TOILET_UNIMPROVED = [14, 23, 42, 43, 96]
+FLOOR_NAT_MAX     = 19
 
-def w_pct_val(series, value, weights):
-    return w_pct(series == value, weights)
+ANALYSIS_VARS = [
+    'v013', 'v025', 'v024', 'v106', 'v190',
+    'anc_visits', 'bmi', 'parity', 'wealth_score',
+    'no_facility', 'water_unprot', 'no_elec', 'nat_floor',
+    'v312', 'v218',
+]
 
-print("=" * 80)
-print("BDHS 2022 CORRECTED ANALYSIS — FIGURES & TABLES")
-print("Variable codes verified against DHS-7 v2 and DHS-8 guides")
-print("=" * 80)
+TAB20 = [mcolors.rgb2hex(c) for c in plt.cm.tab20.colors]
 
-# ============================================================================
-# 1. LOAD AND MERGE DATA
-# ============================================================================
-print("\n[1/12] Loading DHS data files...")
-ir, _ = pyreadstat.read_sav("/kaggle/input/bdir81flsav/BDIR81FL.SAV")
-hr, _ = pyreadstat.read_sav("/kaggle/input/bdhr81flsav/BDHR81FL.SAV")
-ir.columns = ir.columns.str.lower()
-hr.columns = hr.columns.str.lower()
-
-ir['hhid'] = ir['v001'].astype(str).str.zfill(3) + ir['v002'].astype(str).str.zfill(3)
-hr['hhid'] = hr['hv001'].astype(str).str.zfill(3) + hr['hv002'].astype(str).str.zfill(3)
-
-df = ir.merge(hr, on='hhid', how='left', suffixes=('', '_hh'))
-df = df[(df['v012'] >= 15) & (df['v012'] <= 49)].copy()
-df['weight']    = df['v005'] / 1_000_000
-total_weight    = df['weight'].sum()
-df['division_name'] = df['v024'].map(DIVISION_NAMES)
-print(f"  Analytical sample: {len(df):,} women aged 15–49")
-
-# ============================================================================
-# 2. CREATE CORRECT VARIABLES
-# ============================================================================
-print("\n[2/12] Creating corrected analysis variables...")
+def _knn_weights(lons, lats, k=5):
+    rad  = np.deg2rad(np.column_stack([lats, lons]))
+    bt   = BallTree(rad, metric='haversine')
+    _, idx = bt.query(rad, k=k + 1)
+    n    = len(lons)
+    rows = np.repeat(np.arange(n), k)
+    cols = idx[:, 1:].flatten()
+    W    = sparse.csr_matrix(
+        (np.ones(len(rows)), (rows, cols)), shape=(n, n))
+    rs   = np.array(W.sum(axis=1)).flatten()
+    rs[rs == 0] = 1
+    W    = sparse.diags(1.0 / rs) @ W
+    return W, float(W.sum())
 
 
-if 'm14$1' in df.columns:
-    df['anc_visits'] = df['m14$1'].replace(98, np.nan).clip(0, 20)
-elif 'm14_1' in df.columns:
-    df['anc_visits'] = df['m14_1'].replace(98, np.nan).clip(0, 20)
-else:
+def global_moran(vals, W, S0, n_perm=N_PERM, seed=SOM_SEED):
+    rng  = np.random.default_rng(seed)
+    z    = vals - vals.mean()
+    denom = float(z @ z)
+    if denom == 0:
+        return dict(I=np.nan, p_sim=np.nan, z_sim=np.nan)
+    n  = len(z)
+    I  = (n / S0) * float(z @ (W @ z)) / denom
+    EI = -1.0 / (n - 1)
+    ps = []
+    for _ in range(n_perm):
+        p  = rng.permutation(z)
+        ps.append((n / S0) * float(p @ (W @ p)) / float(p @ p))
+    ps = np.array(ps)
+    p_sim = (np.sum(np.abs(ps - EI) >= abs(I - EI)) + 1) / (n_perm + 1)
+    z_sim = (I - ps.mean()) / (ps.std() + 1e-12)
+    return dict(I=round(I,4), p_sim=round(p_sim,4), z_sim=round(z_sim,3))
+
+
+def local_moran(vals, W, n_perm=199, seed=SOM_SEED):
+    rng = np.random.default_rng(seed)
+    z   = vals - vals.mean()
+    s2  = float(z @ z) / max(len(z), 1)
+    if s2 == 0:
+        n = len(z)
+        return np.zeros(n), np.ones(n), np.array(['HL']*n)
+    Wz    = np.array(W @ z).flatten()
+    Is    = (z * Wz) / s2
+    count = np.zeros(len(z))
+    for _ in range(n_perm):
+        p   = rng.permutation(z)
+        Isp = (z * np.array(W @ p).flatten()) / s2
+        count += (np.abs(Isp) >= np.abs(Is))
+    p_sim = (count + 1) / (n_perm + 1)
+    quad  = np.where((z>0)&(Wz>0),'HH',
+            np.where((z<0)&(Wz<0),'LL',
+            np.where((z<0)&(Wz>0),'LH','HL')))
+    return Is, p_sim, quad
+
+
+def w_mean(s, w):
+    m = s.notna() & w.notna() & (w > 0)
+    return float(np.average(s[m], weights=w[m])) if m.sum() > 0 else np.nan
+
+def w_pct(mask, w):
+    d = float(w.sum())
+    return np.nan if d == 0 else 100.0 * float(w[mask].sum()) / d
+
+def w_pct_val(s, v, w):
+    return w_pct(s == v, w)
+
+
+def _safe_usecols(path, wanted):
+    _, meta = pyreadstat.read_sav(str(path), metadataonly=True)
+
+    lc_map = {c.lower(): c for c in meta.column_names}
+
+    actual = [lc_map[w.lower()] for w in wanted if w.lower() in lc_map]
+
+    for anc in ANC_COLS:
+        orig = lc_map.get(anc.lower())
+        if orig and orig not in actual:
+            actual.append(orig)
+
+    if not actual:
+        print(f"    WARNING: no wanted columns found in {Path(path).name}; "
+              f"loading all columns.")
+        df, _ = pyreadstat.read_sav(str(path), apply_value_formats=False)
+    else:
+        df, _ = pyreadstat.read_sav(str(path), usecols=actual,
+                                     apply_value_formats=False)
+
+    df.columns = [str(c).lower() for c in df.columns]
+    return df
+
+
+def load_wave(wave):
+    p = PATHS[wave]
+    print(f"\n  ── Wave {WAVE_LABEL[wave]} ──")
+
+    ir = _safe_usecols(p['ir'], IR_COLS)
+    hr = _safe_usecols(p['hr'], HR_COLS)
+    print(f"     IR {ir.shape[0]:,}×{ir.shape[1]}  "
+          f"HR {hr.shape[0]:,}×{hr.shape[1]}")
+
+    ir['hhid'] = (ir['v001'].astype(str).str.zfill(3) +
+                  ir['v002'].astype(str).str.zfill(3))
+    hr['hhid'] = (hr['hv001'].astype(str).str.zfill(3) +
+                  hr['hv002'].astype(str).str.zfill(3))
+    df = ir.merge(hr, on='hhid', how='left', suffixes=('', '_hh'))
+    del ir, hr; gc.collect()
+
+    df = df[(df['v012'] >= 15) & (df['v012'] <= 49)].copy()
+    df['wave']     = wave
+    df['weight']   = df['v005'] / 1_000_000
+    df['v001_int'] = df['v001'].astype(int)
+
     df['anc_visits'] = np.nan
-    print("  WARNING: m14 column not found")
-nn_anc = df['anc_visits'].notna().sum()
-print(f"  ANC: non-missing={nn_anc:,} ({100*nn_anc/len(df):.1f}%) — 83% missing is expected (DHS-8 2-yr window)")
+    for col in ANC_COLS:
+        c = col.lower().replace('$', '$')
+        if c in df.columns:
+            df['anc_visits'] = df[c].replace(98, np.nan).clip(0, 20)
+            break
+
+    if 'v445' in df.columns:
+        df['bmi'] = df['v445'].where(df['v445'].between(1200, 6000)) / 100
+    else:
+        df['bmi'] = np.nan
+
+    df['parity'] = df.get('v201', np.nan)
+
+    if 'hv205' in df.columns:
+        df['no_facility']    = df['hv205'].isin(TOILET_OPEN_DEF).astype('int8')
+        df['unimproved_san'] = df['hv205'].isin(TOILET_UNIMPROVED).astype('int8')
+    else:
+        df['no_facility'] = df['unimproved_san'] = np.nan
+
+    df['water_unprot'] = (df['hv201'].isin(WATER_UNPROT).astype('int8')
+                          if 'hv201' in df.columns else np.nan)
+
+    df['no_elec'] = ((df['hv206'] == 0).astype('int8')
+                     if 'hv206' in df.columns else np.nan)
+
+    df['nat_floor'] = (df['hv213'].between(10, FLOOR_NAT_MAX).astype('int8')
+                       if 'hv213' in df.columns else np.nan)
+
+    if 'hv271' in df.columns:
+        df['wealth_score'] = df['hv271']
+    elif 'hv270' in df.columns:
+        df['wealth_score'] = df['hv270']
+    else:
+        df['wealth_score'] = np.nan
+
+    if 'v024' in df.columns:
+        df['division_name'] = df['v024'].map(DIVISION_NAMES)
+
+    drop_cols = ['hv001', 'hv002', 'hv201', 'hv205', 'hv206',
+                 'hv213', 'hv270', 'hv271', 'hhid', 'v005']
+    df.drop(columns=[c for c in drop_cols if c in df.columns],
+            inplace=True)
+    gc.collect()
+
+    n_anc = df['anc_visits'].notna().sum()
+    print(f"     n={len(df):,}  cols={df.shape[1]}  "
+          f"ANC non-missing={n_anc:,} ({100*n_anc/len(df):.1f}%)")
+    print(f"     RAM: ~{df.memory_usage(deep=True).sum()/1e6:.0f} MB")
+    return df
 
 
-df['bmi'] = df['v445'].where(df['v445'].between(1200, 6000)) / 100 if 'v445' in df.columns else np.nan
-print(f"  BMI: non-missing={df['bmi'].notna().sum():,} ({100*df['bmi'].notna().mean():.1f}%) — ~67% missing expected (non-pregnant non-postpartum only)")
-
-# Parity (v201)
-df['parity'] = df['v201'] if 'v201' in df.columns else np.nan
-
-# Age (v012)
-df['age'] = df['v012'] if 'v012' in df.columns else np.nan
-
-# Education (v106)
-df['education_label'] = df['v106'].map(EDUCATION_LABELS) if 'v106' in df.columns else np.nan
-df['no_education']    = (df['v106'] == 0).astype(int) if 'v106' in df.columns else np.nan
-df['secondary_plus']  = (df['v106'] >= 2).astype(int) if 'v106' in df.columns else np.nan
-
-# TOILET — CORRECTED: hv205 (not hv206)
-if 'hv205' in df.columns:
-    df['no_facility']    = df['hv205'].isin(TOILET_OPEN_DEF).astype(int)
-    df['unimproved_san'] = df['hv205'].isin(TOILET_UNIMPROVED).astype(int)
-    df['any_unimproved'] = df['hv205'].isin(TOILET_OPEN_DEF + TOILET_UNIMPROVED).astype(int)
-    print(f"  Toilet (hv205): open defecation={df['no_facility'].sum():,} ({100*df['no_facility'].mean():.2f}%), "
-          f"unimproved={df['unimproved_san'].sum():,} ({100*df['unimproved_san'].mean():.2f}%)")
-else:
-    df['no_facility'] = df['unimproved_san'] = df['any_unimproved'] = np.nan
-    print("  WARNING: hv205 not found")
+def build_X(df, extra_vars=None):
+    vars_ = ANALYSIS_VARS + (extra_vars or [])
+    avail = [v for v in vars_ if v in df.columns]
+    X = StandardScaler().fit_transform(
+        SimpleImputer(strategy='median').fit_transform(
+            df[avail].values)).astype(np.float32)
+    return X, avail
 
 
-if 'hv201' in df.columns:
-    df['water_unprot'] = df['hv201'].isin(WATER_UNPROTECTED).astype(int)
-    print(f"  Unprotected water (hv201∈[32,42,43,96]): n={df['water_unprot'].sum():,} ({100*df['water_unprot'].mean():.2f}%)")
-else:
-    df['water_unprot'] = np.nan
-
-
-if 'hv206' in df.columns:
-    df['no_elec']       = (df['hv206'] == 0).astype(int)
-    df['has_elec']      = (df['hv206'] == 1).astype(int)
-    print(f"  No electricity (hv206==0): n={df['no_elec'].sum():,} ({100*df['no_elec'].mean():.2f}%)")
-else:
-    df['no_elec'] = df['has_elec'] = np.nan
-    print("  WARNING: hv206 not found")
-
-if 'hv213' in df.columns:
-    df['nat_floor'] = df['hv213'].between(10, FLOOR_NATURAL_MAX).astype(int)
-    print(f"  Natural floor (hv213 in 10-19): n={df['nat_floor'].sum():,} ({100*df['nat_floor'].mean():.2f}%)")
-else:
-    df['nat_floor'] = np.nan
-    print("  WARNING: hv213 not found")
-
-
-if 'hv271' in df.columns:
-    df['wealth_score'] = df['hv271']
-    print(f"  Wealth score (hv271 continuous): mean={df['wealth_score'].mean():.0f}, SD={df['wealth_score'].std():.0f}")
-elif 'hv270' in df.columns:
-    df['wealth_score'] = df['hv270']
-    print("  NOTE: hv271 not found, falling back to hv270 (quintile)")
-else:
-    df['wealth_score'] = np.nan
-
-
-df['rural']          = (df['v025'] == 2).astype(int) if 'v025' in df.columns else np.nan
-df['wealth_quintile'] = df['v190'].map(WEALTH_LABELS) if 'v190' in df.columns else np.nan
-
-# Contraception — v312 (current method; modern = codes 1-13 per DHS-7/8)
-# DHS modern methods: pill=1, IUD=2, injections=3, diaphragm=4, condom=5,
-# female sterilization=6, male sterilization=7, implants=11, etc.
-MODERN_CONTRACEPTIVE_CODES = [1, 2, 3, 4, 5, 6, 7, 11, 13]
-if 'v312' in df.columns:
-    df['modern_contraception'] = df['v312'].isin(MODERN_CONTRACEPTIVE_CODES).astype(int)
-else:
-    df['modern_contraception'] = 0
-
-# ============================================================================
-# 3. FEATURE MATRIX
-# ============================================================================
-print("\n[3/12] Building feature matrix...")
-avail_vars = [v for v in ANALYSIS_VARS if v in df.columns]
-miss_vars  = [v for v in ANALYSIS_VARS if v not in df.columns]
-if miss_vars:
-    print(f"  WARNING — missing vars: {miss_vars}")
-
-X_raw   = df[avail_vars].copy()
-imputer = SimpleImputer(strategy='median')
-scaler  = StandardScaler()
-X       = scaler.fit_transform(imputer.fit_transform(X_raw))
-print(f"  Feature matrix: {X.shape[0]:,} × {X.shape[1]}")
-print("  Imputation rates for key variables:")
-for v in ['anc_visits', 'bmi', 'v312']:
-    if v in df.columns:
-        print(f"    {v}: {100*df[v].isna().mean():.1f}% imputed")
-
-# ============================================================================
-# 4. TRAIN SOM
-# ============================================================================
-print(f"\n[4/12] Training SOM ({SOM_ROWS}×{SOM_COLS}, {SOM_EPOCHS} epochs, sigma={SOM_SIGMA}, lr={SOM_LR})...")
-np.random.seed(RANDOM_SEED)
-try:
+def train_som(X, epochs=SOM_EPOCHS, seed=SOM_SEED):
+    np.random.seed(seed)
     som = MiniSom(SOM_ROWS, SOM_COLS, X.shape[1],
                   sigma=SOM_SIGMA, learning_rate=SOM_LR,
-                  neighborhood_function='gaussian', topology='rectangular',
-                  random_seed=RANDOM_SEED)
-except TypeError:
-    som = MiniSom(SOM_ROWS, SOM_COLS, X.shape[1],
-                  sigma=SOM_SIGMA, learning_rate=SOM_LR,
-                  neighborhood_function='gaussian', topology='rectangular')
-
-som.random_weights_init(X)
-try:
-    som.train_batch(X, SOM_EPOCHS, verbose=False)
-except AttributeError:
-    som.train(X, SOM_EPOCHS * len(X))
-
-qe = som.quantization_error(X)
-te = som.topographic_error(X)
-print(f"  QE={qe:.4f}, TE={te:.4f} ({100*te:.1f}%)")
-
-# ============================================================================
-# 5. CLUSTER EXTRACTION — k=8..15 VALIDATION
-# ============================================================================
-print(f"\n[5/12] Extracting clusters with multi-metric validation (k=8..15)...")
-prototypes = som.get_weights().reshape(SOM_ROWS * SOM_COLS, X.shape[1])
-
-print(f"  {'k':>3}  {'Silhouette':>12}  {'Davies-Bouldin':>15}  {'Calinski-Harabasz':>18}")
-print("  " + "-" * 55)
-val_results = {}
-for k in range(8, 16):
-    np.random.seed(RANDOM_SEED)
-    lbl = KMeans(n_clusters=k, init='k-means++', n_init=10,
-                 random_state=RANDOM_SEED).fit_predict(prototypes)
-    val_results[k] = {
-        'sil': silhouette_score(prototypes, lbl),
-        'db' : davies_bouldin_score(prototypes, lbl),
-        'ch' : calinski_harabasz_score(prototypes, lbl),
-    }
-    m = " <-- selected" if k == N_CLUSTERS else ""
-    print(f"  {k:>3}  {val_results[k]['sil']:>12.4f}  {val_results[k]['db']:>15.4f}  {val_results[k]['ch']:>18.1f}{m}")
-
-np.random.seed(RANDOM_SEED)
-kmeans        = KMeans(n_clusters=N_CLUSTERS, init='k-means++', n_init=10, random_state=RANDOM_SEED)
-proto_labels  = kmeans.fit_predict(prototypes)
-sil_final     = val_results[N_CLUSTERS]['sil']
-
-assignments = []
-for x in X:
-    w = som.winner(x)
-    assignments.append(int(proto_labels[w[0] * SOM_COLS + w[1]]) + 1)
-df['cluster'] = assignments
-colors20 = plt.cm.tab20(np.linspace(0, 1, N_CLUSTERS))
-print(f"\n  Final silhouette (k={N_CLUSTERS}): {sil_final:.4f}")
-
-# ============================================================================
-# 6. CLUSTER PROFILES
-# ============================================================================
-print("\n[6/12] Building cluster profiles...")
-profiles = []
-for c in sorted(df['cluster'].unique()):
-    cd = df[df['cluster'] == c]
-    w  = cd['weight']
-    row = {
-        'Cluster':           c,
-        'N':                 len(cd),
-        'Freq_%':            round(100 * w.sum() / total_weight, 1),
-        'ANC_mean':          round(w_mean(cd['anc_visits'], w), 2),
-        'BMI_mean':          round(w_mean(cd['bmi'], w), 1),
-        'Parity_mean':       round(w_mean(cd['parity'], w), 2),
-        'Age_mean':          round(w_mean(cd['age'], w), 1) if 'age' in cd else np.nan,
-        'NoEd_%':            round(w_pct(cd['no_education'] == 1, w), 1),
-        'SecPlus_%':         round(w_pct(cd['secondary_plus'] == 1, w), 1),
-        'ModContracept_%':   round(w_pct(cd['modern_contraception'] == 1, w), 1),
-        # CORRECTED WASH variables
-        'NoFacility_%':      round(w_pct(cd['no_facility'] == 1, w), 2),    # hv205==31
-        'UnimpSan_%':        round(w_pct(cd['unimproved_san'] == 1, w), 2), # hv205∈[14,23,42,43,96]
-        'UnprotWater_%':     round(w_pct(cd['water_unprot'] == 1, w), 2),
-        'NoElec_%':          round(w_pct(cd['no_elec'] == 1, w), 2),       
-        'NatFloor_%':        round(w_pct(cd['nat_floor'] == 1, w), 1),      
-        'Rural_%':           round(w_pct(cd['rural'] == 1, w), 1),
-        'Top_Division':      cd['division_name'].value_counts().idxmax() if 'division_name' in cd.columns and len(cd) > 0 else 'N/A',
-    }
-    if 'v190' in cd.columns:
-        row['Poorest_%'] = round(w_pct_val(cd['v190'], 1, w), 1)
-        row['Richest_%'] = round(w_pct_val(cd['v190'], 5, w), 1)
-    profiles.append(row)
-
-profile_df = pd.DataFrame(profiles)
-profile_df.to_csv('/kaggle/working/cluster_profiles_corrected.csv', index=False)
-print("  ✓ Saved: cluster_profiles_corrected.csv")
-
-# ============================================================================
-# TABLE 1 — Publication-quality cluster profiles image
-# ============================================================================
-print("\n  Generating Table 1 image...")
-table1_cols = ['Cluster', 'N', 'Freq_%', 'ANC_mean', 'BMI_mean', 'Parity_mean',
-               'Age_mean', 'NoEd_%', 'SecPlus_%', 'NoFacility_%', 'UnimpSan_%',
-               'UnprotWater_%', 'NoElec_%', 'NatFloor_%', 'Rural_%', 'Top_Division']
-t1 = profile_df[table1_cols]
-
-fig, ax = plt.subplots(figsize=(22, 7))
-ax.axis('off')
-tbl = ax.table(cellText=t1.values, colLabels=t1.columns, cellLoc='center', loc='center')
-tbl.auto_set_font_size(False)
-tbl.set_fontsize(7.5)
-tbl.scale(1, 2.0)
-header_color = '#2E5F9E'
-for j in range(len(t1.columns)):
-    tbl[(0, j)].set_facecolor(header_color)
-    tbl[(0, j)].set_text_props(weight='bold', color='white')
-for i in range(1, len(t1) + 1):
-    for j in range(len(t1.columns)):
-        tbl[(i, j)].set_facecolor('#EEF2F8' if i % 2 == 0 else 'white')
+                  neighborhood_function='gaussian',
+                  topology='rectangular',
+                  random_seed=seed)
+    som.random_weights_init(X)
+    try:
+        som.train_batch(X, epochs, verbose=False)
+    except AttributeError:
+        som.train(X, epochs * len(X))
+    return som, som.quantization_error(X), som.topographic_error(X)
 
 
-wash_cols = [table1_cols.index(c) for c in ['NoFacility_%', 'UnimpSan_%', 'UnprotWater_%', 'NoElec_%', 'NatFloor_%']]
-for i in range(1, len(t1) + 1):
-    for j in wash_cols:
-        tbl[(i, j)].set_facecolor('#FFF3CD' if i % 2 == 0 else '#FFFBF0')
-
-ax.set_title(
-    'Table 1: Comprehensive Cluster Profiles —  (Weighted Statistics)\n'
-    'Note: WASH variables use correct DHS codes — toilet=hv205, electricity=hv206, floor=hv213',
-    fontsize=11, fontweight='bold', pad=12)
-plt.tight_layout()
-plt.savefig('/kaggle/working/Table1_ClusterProfiles_Corrected.png', dpi=300, bbox_inches='tight')
-plt.close()
-print("  ✓ Saved: Table1_ClusterProfiles_Corrected.png")
-
-# ============================================================================
-# FIGURE 1 — Cluster size distribution (bar + pie)
-# ============================================================================
-print("\n[7/12] Generating figures...")
-fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
-fig.suptitle('Figure 1: Cluster Size Distribution', fontsize=14, fontweight='bold')
-
-bars = ax1.bar(profile_df['Cluster'], profile_df['Freq_%'],
-               color=colors20, edgecolor='black', linewidth=0.5)
-for bar, pct in zip(bars, profile_df['Freq_%']):
-    ax1.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.2,
-             f'{pct:.1f}%', ha='center', va='bottom', fontsize=8)
-ax1.set_xlabel('Cluster'); ax1.set_ylabel('Percentage (%)')
-ax1.set_title('(a) Frequency Distribution'); ax1.grid(axis='y', alpha=0.3)
-ax1.set_xticks(profile_df['Cluster'])
-
-wedges, texts, autotexts = ax2.pie(
-    profile_df['Freq_%'],
-    labels=[f'C{i}' for i in profile_df['Cluster']],
-    autopct='%1.1f%%', colors=colors20, startangle=90, pctdistance=0.8)
-for at in autotexts:
-    at.set_fontsize(7)
-ax2.set_title('(b) Composition')
-plt.tight_layout()
-plt.savefig('/kaggle/working/Fig1_ClusterSize.png', dpi=300, bbox_inches='tight')
-plt.close()
-print("  ✓ Fig1_ClusterSize.png")
-
-# ============================================================================
-# FIGURE 2 — Six-panel maternal health indicators
-# ============================================================================
-fig, axes = plt.subplots(2, 3, figsize=(18, 10))
-fig.suptitle('Figure 2: Maternal Health Indicators by Cluster', fontsize=14, fontweight='bold')
-
-# ANC
-axes[0, 0].bar(profile_df['Cluster'], profile_df['ANC_mean'], color=colors20, edgecolor='black', lw=0.5)
-axes[0, 0].axhline(4, color='red', ls='--', lw=1.5, label='WHO 4+ visits')
-axes[0, 0].set_title('(a) Mean ANC Visits'); axes[0, 0].set_ylabel('Visits')
-axes[0, 0].legend(fontsize=8); axes[0, 0].grid(axis='y', alpha=0.3)
-axes[0, 0].set_xticks(profile_df['Cluster'])
-
-# BMI
-axes[0, 1].bar(profile_df['Cluster'], profile_df['BMI_mean'], color=colors20, edgecolor='black', lw=0.5)
-axes[0, 1].axhline(18.5, color='orange', ls='--', lw=1, label='Underweight')
-axes[0, 1].axhline(25.0, color='red',    ls='--', lw=1, label='Overweight')
-axes[0, 1].axhline(30.0, color='darkred',ls='--', lw=1, label='Obese')
-axes[0, 1].set_title('(b) Mean BMI'); axes[0, 1].set_ylabel('BMI (kg/m²)')
-axes[0, 1].legend(fontsize=7); axes[0, 1].grid(axis='y', alpha=0.3)
-axes[0, 1].set_xticks(profile_df['Cluster'])
-
-# Parity
-axes[0, 2].bar(profile_df['Cluster'], profile_df['Parity_mean'], color=colors20, edgecolor='black', lw=0.5)
-axes[0, 2].axhline(profile_df['Parity_mean'].mean(), color='navy', ls=':', lw=1, label='Sample mean')
-axes[0, 2].set_title('(c) Mean Parity'); axes[0, 2].set_ylabel('Children Born')
-axes[0, 2].legend(fontsize=8); axes[0, 2].grid(axis='y', alpha=0.3)
-axes[0, 2].set_xticks(profile_df['Cluster'])
-
-# Age
-axes[1, 0].bar(profile_df['Cluster'], profile_df['Age_mean'], color=colors20, edgecolor='black', lw=0.5)
-axes[1, 0].set_title('(d) Mean Age'); axes[1, 0].set_ylabel('Age (years)')
-axes[1, 0].grid(axis='y', alpha=0.3); axes[1, 0].set_xticks(profile_df['Cluster'])
-
-# Secondary+ Education
-axes[1, 1].bar(profile_df['Cluster'], profile_df['SecPlus_%'], color=colors20, edgecolor='black', lw=0.5)
-axes[1, 1].set_title('(e) Secondary+ Education'); axes[1, 1].set_ylabel('Percentage (%)')
-axes[1, 1].grid(axis='y', alpha=0.3); axes[1, 1].set_xticks(profile_df['Cluster'])
-
-# Rural Residence
-axes[1, 2].bar(profile_df['Cluster'], profile_df['Rural_%'], color=colors20, edgecolor='black', lw=0.5)
-axes[1, 2].set_title('(f) Rural Residence'); axes[1, 2].set_ylabel('Percentage (%)')
-axes[1, 2].grid(axis='y', alpha=0.3); axes[1, 2].set_xticks(profile_df['Cluster'])
-
-for ax in axes.flat:
-    ax.set_xlabel('Cluster')
-plt.tight_layout()
-plt.savefig('/kaggle/working/Fig2_MaternalHealthIndicators.png', dpi=300, bbox_inches='tight')
-plt.close()
-print("  ✓ Fig2_MaternalHealthIndicators.png")
-
-# ============================================================================
-# FIGURE 3 — WASH indicators (4-panel) 
-# ============================================================================
-fig, axes = plt.subplots(2, 2, figsize=(14, 10))
-fig.suptitle(
-    'Figure 3: WASH Infrastructure Indicators by Cluster\n'
-    '(Corrected: toilet=hv205, electricity=hv206, floor=hv213)',
-    fontsize=13, fontweight='bold')
+def extract_clusters(som, X, k=N_CLUSTERS, seed=SOM_SEED):
+    protos = som.get_weights().reshape(-1, X.shape[1])
+    np.random.seed(seed)
+    km     = KMeans(n_clusters=k, init='k-means++',
+                    n_init=10, random_state=seed)
+    plbl   = km.fit_predict(protos)
+    sil    = silhouette_score(protos, plbl)
+    labels = np.array([
+        int(plbl[som.winner(x)[0] * SOM_COLS + som.winner(x)[1]]) + 1
+        for x in X], dtype=np.int8)
+    return labels, sil, protos, plbl
 
 
-axes[0, 0].barh(profile_df['Cluster'], profile_df['NoFacility_%'],
-                color=colors20, edgecolor='black', lw=0.5)
-axes[0, 0].set_title('(a) Open Defecation / No Toilet Facility\n(hv205==31) [CORRECTED]')
-axes[0, 0].set_xlabel('Percentage (%)'); axes[0, 0].set_ylabel('Cluster')
-axes[0, 0].invert_yaxis(); axes[0, 0].grid(axis='x', alpha=0.3)
+def profile_clusters(df, k):
+    tw   = df['weight'].sum()
+    rows = []
+    for c in range(1, k + 1):
+        cd = df[df['cluster'] == c]
+        if len(cd) == 0:
+            continue
+        w = cd['weight']
+        r = {
+            'cluster'         : c,
+            'N'               : len(cd),
+            'freq_pct'        : round(100 * w.sum() / tw, 2),
+            'anc_mean'        : round(w_mean(cd['anc_visits'], w), 2),
+            'bmi_mean'        : round(w_mean(cd['bmi'], w), 1),
+            'parity'          : round(w_mean(cd['parity'], w), 2),
+            'age_mean'        : round(w_mean(cd['v012'], w), 1) if 'v012' in cd else np.nan,
+            'rural_pct'       : round(w_pct(cd['v025'] == 2, w), 1) if 'v025' in cd else np.nan,
+            'no_ed_pct'       : round(w_pct_val(cd['v106'], 0, w), 1) if 'v106' in cd else np.nan,
+            'sec_plus_pct'    : round(w_pct(cd['v106'] >= 2, w), 1) if 'v106' in cd else np.nan,
+            'poorest_pct'     : round(w_pct_val(cd['v190'], 1, w), 1) if 'v190' in cd else np.nan,
+            'richest_pct'     : round(w_pct_val(cd['v190'], 5, w), 1) if 'v190' in cd else np.nan,
+            'no_facility_pct' : round(w_pct(cd['no_facility'] == 1, w), 2) if 'no_facility' in cd else np.nan,
+            'unimp_san_pct'   : round(w_pct(cd['unimproved_san'] == 1, w), 2) if 'unimproved_san' in cd else np.nan,
+            'water_unprot_pct': round(w_pct(cd['water_unprot'] == 1, w), 2) if 'water_unprot' in cd else np.nan,
+            'no_elec_pct'     : round(w_pct(cd['no_elec'] == 1, w), 2) if 'no_elec' in cd else np.nan,
+            'nat_floor_pct'   : round(w_pct(cd['nat_floor'] == 1, w), 1) if 'nat_floor' in cd else np.nan,
+        }
+        if 'division_name' in cd.columns:
+            vc = cd['division_name'].value_counts()
+            r['top_division'] = vc.idxmax() if len(vc) else 'N/A'
+        rows.append(r)
+    return pd.DataFrame(rows)
 
-# Unimproved sanitation (hv205∈[14,23,42,43,96])
-axes[0, 1].barh(profile_df['Cluster'], profile_df['UnimpSan_%'],
-                color=colors20, edgecolor='black', lw=0.5)
-axes[0, 1].set_title('(b) Unimproved Sanitation\n(hv205∈[14,23,42,43,96])')
-axes[0, 1].set_xlabel('Percentage (%)'); axes[0, 1].set_ylabel('Cluster')
-axes[0, 1].invert_yaxis(); axes[0, 1].grid(axis='x', alpha=0.3)
 
-# Unprotected water (hv201∈[32,42,43,96])
-axes[1, 0].barh(profile_df['Cluster'], profile_df['UnprotWater_%'],
-                color=colors20, edgecolor='black', lw=0.5)
-axes[1, 0].set_title('(c) Unprotected Water\n(hv201∈[32,42,43,96]; 43=surface water, not tanker)')
-axes[1, 0].set_xlabel('Percentage (%)'); axes[1, 0].set_ylabel('Cluster')
-axes[1, 0].invert_yaxis(); axes[1, 0].grid(axis='x', alpha=0.3)
+def run_pillar2_wave(wave):
+    df = load_wave(wave)
+
+    X, avail = build_X(df)
+    print(f"    Features: {len(avail)}  X shape: {X.shape}")
+
+    print(f"    Training SOM …", end='', flush=True)
+    som, qe, te = train_som(X)
+    print(f"  QE={qe:.4f}  TE={te:.4f} ({100*te:.1f}%)")
+
+    labels, sil, protos, plbl = extract_clusters(som, X)
+    df['cluster'] = labels.astype(int)
+    print(f"    k={N_CLUSTERS}  Silhouette={sil:.4f}")
+
+    prof = profile_clusters(df, N_CLUSTERS)
+    prof['wave'] = wave
+    prof.to_csv(OUT_DIR / f'wave_som_profiles_{wave}.csv', index=False)
+
+    keep_cols = ([v for v in ANALYSIS_VARS if v in df.columns]
+                 + ['cluster', 'wave', 'weight', 'v001_int']
+                 + (['division_name'] if 'division_name' in df.columns else []))
+    df[keep_cols].to_parquet(
+        OUT_DIR / f'wave_features_{wave}.parquet', index=False)
+
+    df[['v001_int', 'cluster']].to_parquet(
+        OUT_DIR / f'wave_gps_cluster_{wave}.parquet', index=False)
+
+    print(f"    Saved: wave_som_profiles_{wave}.csv  "
+          f"wave_features_{wave}.parquet  wave_gps_cluster_{wave}.parquet")
+
+    del df, X; gc.collect()
+    return sil, protos, plbl
 
 
-axes[1, 1].barh(profile_df['Cluster'], profile_df['NoElec_%'],
-                color=colors20, edgecolor='black', lw=0.5)
-axes[1, 1].set_title('(d) No Electricity\n(hv206==0) [CORRECTED]')
-axes[1, 1].set_xlabel('Percentage (%)'); axes[1, 1].set_ylabel('Cluster')
-axes[1, 1].invert_yaxis(); axes[1, 1].grid(axis='x', alpha=0.3)
+def run_pillar2(waves):
+    print("\n" + "="*70)
+    print("PILLAR 2 — LONGITUDINAL ARCHETYPE TRACKING")
+    print("="*70)
 
-plt.tight_layout()
-plt.savefig('/kaggle/working/Fig3_WASH_Indicators.png', dpi=300, bbox_inches='tight')
-plt.close()
-print("  ✓ Fig3_WASH_Indicators.png")
+    protos_ = {}
+    plbls_  = {}
+    sils_   = {}
 
-# ============================================================================
-# FIGURE 4 — WASH heatmap 
-# ============================================================================
-wash_data = profile_df.set_index('Cluster')[['NoFacility_%', 'UnimpSan_%', 'UnprotWater_%',
-                                              'NoElec_%', 'NatFloor_%']].T
-wash_data.index = ['Open Defecation\n(hv205=31)', 'Unimproved\nSanitation\n(hv205∈[14,23,42,43,96])',
-                   'Unprotected\nWater', 'No Electricity\n(hv206=0)', 'Natural Floor\n(hv213=10-19)']
+    for wave in waves:
+        print(f"\n  Wave {WAVE_LABEL[wave]}:")
+        sil, proto, plbl = run_pillar2_wave(wave)
+        protos_[wave] = proto
+        plbls_[wave]  = plbl
+        sils_[wave]   = sil
 
-fig, ax = plt.subplots(figsize=(14, 6))
-sns.heatmap(wash_data, annot=True, fmt='.1f', cmap='YlOrRd',
-            cbar_kws={'label': 'Percentage (%)'}, linewidths=0.5, ax=ax)
-ax.set_title(
-    'Figure 4: WASH Indicators Heatmap by Cluster\n'
-    '(Correct variables: hv205=toilet, hv206=electricity, hv213=floor)',
-    fontsize=12, fontweight='bold')
-ax.set_xlabel('Cluster'); ax.set_ylabel('WASH Indicator')
-plt.tight_layout()
-plt.savefig('/kaggle/working/Fig4_WASH_Heatmap.png', dpi=300, bbox_inches='tight')
-plt.close()
-print("  ✓ Fig4_WASH_Heatmap.png")
+    print("\n  Computing pairwise prototype ARI …")
+    ari_mat = pd.DataFrame(index=waves, columns=waves, dtype=float)
+    for w1 in waves:
+        for w2 in waves:
+            if w1 == w2:
+                ari_mat.loc[w1, w2] = 1.0
+            else:
+                dists  = euclidean_distances(protos_[w1], protos_[w2])
+                mapped = plbls_[w2][dists.argmin(axis=1)]
+                ari_mat.loc[w1, w2] = round(
+                    adjusted_rand_score(plbls_[w1], mapped), 3)
+    ari_mat.to_csv(OUT_DIR / 'longitudinal_ari_matrix.csv')
+    print("  ARI matrix:\n", ari_mat.to_string())
 
-# ============================================================================
-# FIGURE 5 — Geographic distribution (stacked bar)
-# ============================================================================
-if 'division_name' in df.columns:
-    div_order   = [DIVISION_NAMES[i] for i in sorted(DIVISION_NAMES)]
-    div_crosstab = (pd.crosstab(df['division_name'], df['cluster'],
-                                values=df['weight'], aggfunc='sum',
-                                normalize='columns') * 100)
-    div_crosstab = div_crosstab.reindex([d for d in div_order if d in div_crosstab.index])
-    div_crosstab.to_csv('/kaggle/working/division_distribution_corrected.csv')
+    rows = []
+    for wave in waves:
+        prof = pd.read_csv(OUT_DIR / f'wave_som_profiles_{wave}.csv')
+        for _, row in prof.iterrows():
+            rows.append({'wave': wave, 'wave_label': WAVE_LABEL[wave],
+                         **{c: row.get(c, np.nan) for c in
+                            ['cluster','freq_pct','anc_mean','no_elec_pct',
+                             'water_unprot_pct','nat_floor_pct',
+                             'poorest_pct','rural_pct']}})
+    pd.DataFrame(rows).to_csv(
+        OUT_DIR / 'archetype_size_trends.csv', index=False)
 
-    fig, ax = plt.subplots(figsize=(14, 8))
-    div_crosstab.T.plot(kind='bar', stacked=True, ax=ax, colormap='tab20')
-    ax.set_title('Figure 5: Geographic Distribution by Cluster', fontsize=14, fontweight='bold')
-    ax.set_xlabel('Cluster'); ax.set_ylabel('Percentage (%)')
-    ax.set_xticklabels([f'C{i}' for i in range(1, N_CLUSTERS + 1)], rotation=0)
-    ax.legend(title='Division', bbox_to_anchor=(1.05, 1), loc='upper left')
-    ax.grid(axis='y', alpha=0.3)
+    _fig_pillar2(waves, sils_)
+    _fig_ari_heatmap(waves, ari_mat)
+
+    del protos_, plbls_; gc.collect()
+    return sils_, ari_mat
+
+
+def run_pillar1(waves):
+    print("\n" + "="*70)
+    print("PILLAR 1 — POOLED CROSS-WAVE SOM (2011–2022)")
+    print("="*70)
+
+    parts = [pd.read_parquet(OUT_DIR / f'wave_features_{w}.parquet')
+             for w in waves]
+    pooled = pd.concat(parts, ignore_index=True)
+    del parts; gc.collect()
+    pooled['wave_ord'] = pooled['wave'].map(
+        {2011:1, 2014:2, 2018:3, 2022:4})
+    print(f"  Pooled n={len(pooled):,}  "
+          f"RAM~{pooled.memory_usage(deep=True).sum()/1e6:.0f}MB")
+
+    X, avail = build_X(pooled, extra_vars=['wave_ord'])
+    print(f"  Features: {len(avail)}")
+    print(f"  Training pooled SOM {SOM_ROWS}×{SOM_COLS}, {SOM_EPOCHS} epochs …")
+    som, qe, te = train_som(X)
+    print(f"  QE={qe:.4f}  TE={te:.4f} ({100*te:.1f}%)")
+
+    protos = som.get_weights().reshape(-1, X.shape[1])
+    print(f"\n  Cluster validation (k=12–16):")
+    print(f"  {'k':>4}  {'Silhouette':>11}  {'DB':>9}  {'CH':>10}")
+    for k in range(12, 17):
+        np.random.seed(SOM_SEED)
+        lbl = KMeans(n_clusters=k, init='k-means++',
+                     n_init=10, random_state=SOM_SEED).fit_predict(protos)
+        s = silhouette_score(protos, lbl)
+        d = davies_bouldin_score(protos, lbl)
+        c = calinski_harabasz_score(protos, lbl)
+        mark = " ← selected" if k == N_CLUSTERS else ""
+        print(f"  {k:>4}  {s:>11.4f}  {d:>9.4f}  {c:>10.1f}{mark}")
+
+    labels, sil, protos, plbl = extract_clusters(som, X, k=N_CLUSTERS)
+    pooled['cluster'] = labels.astype(int)
+    print(f"\n  k={N_CLUSTERS}  Silhouette={sil:.4f}")
+
+    wc = pd.crosstab(pooled['cluster'], pooled['wave'],
+                     normalize='index') * 100
+    wc.to_csv(OUT_DIR / 'pooled_cluster_wave_composition.csv')
+
+    rows = []
+    for c in range(1, N_CLUSTERS + 1):
+        cd   = pooled[pooled['cluster'] == c]
+        wpct = cd['wave'].value_counts(normalize=True) * 100
+        rows.append({
+            'cluster'   : c,
+            'persistent': all(wpct.get(w, 0) > 5
+                              for w in [2011, 2014, 2018, 2022]),
+            **{f'pct_{w}': round(wpct.get(w, 0), 1)
+               for w in [2011, 2014, 2018, 2022]},
+        })
+    pd.DataFrame(rows).to_csv(
+        OUT_DIR / 'pooled_archetype_persistence.csv', index=False)
+
+    prof = profile_clusters(pooled, N_CLUSTERS)
+    prof['wave'] = 'pooled'
+    prof.to_csv(OUT_DIR / 'pooled_som_profiles.csv', index=False)
+    print("  Saved: pooled_som_profiles.csv  pooled_archetype_persistence.csv")
+
+    _fig_pooled_heatmap(prof)
+
+    del pooled, X, som; gc.collect()
+    return sil
+
+
+def run_bootstrap(waves, n_iter=N_BOOT):
+    print(f"\n  Bootstrap stability ({n_iter} iters, 80% subsample) …")
+    parts = [pd.read_parquet(OUT_DIR / f'wave_features_{w}.parquet')
+             for w in waves]
+    pooled = pd.concat(parts, ignore_index=True)
+    del parts; gc.collect()
+    pooled['wave_ord'] = pooled['wave'].map(
+        {2011:1, 2014:2, 2018:3, 2022:4})
+    X, _ = build_X(pooled, extra_vars=['wave_ord'])
+    del pooled; gc.collect()
+
+    n_sub = int(0.8 * len(X))
+    som_ref, _, _ = train_som(X, epochs=2000)
+    ref_lbl, _, _, _ = extract_clusters(som_ref, X)
+    del som_ref; gc.collect()
+
+    scores = []
+    for i in range(n_iter):
+        np.random.seed(SOM_SEED + i)
+        idx   = np.random.choice(len(X), size=n_sub, replace=False)
+        som_s, _, _ = train_som(X[idx], epochs=2000, seed=SOM_SEED + i)
+        lbl_s, _, _, _ = extract_clusters(som_s, X[idx])
+        scores.append(adjusted_rand_score(ref_lbl[idx], lbl_s))
+        del som_s; gc.collect()
+        if (i + 1) % 10 == 0:
+            print(f"    iter {i+1}/{n_iter}  "
+                  f"mean ARI={np.mean(scores):.3f}")
+
+    del X; gc.collect()
+    print(f"  Bootstrap ARI: mean={np.mean(scores):.3f}  "
+          f"SD={np.std(scores):.3f}  "
+          f"[{np.min(scores):.3f}, {np.max(scores):.3f}]")
+    pd.DataFrame({'ari': scores}).to_csv(
+        OUT_DIR / 'bootstrap_ari_scores.csv', index=False)
+
+
+def run_pillar3(waves):
+    print("\n" + "="*70)
+    print("PILLAR 3 — GEOSPATIAL CHANGE MAPPING")
+    print("="*70)
+
+    moran_rows  = []
+    spatial_key = {}
+
+    for wave in waves:
+        print(f"\n  Wave {WAVE_LABEL[wave]}:")
+
+        shp = PATHS[wave]['shp']
+        if not Path(shp).exists():
+            print(f"    WARNING: shapefile not found — {shp}"); continue
+        gdf = gpd.read_file(str(shp))
+        gdf.columns = gdf.columns.str.upper()
+        if 'DHSCLUST' not in gdf.columns:
+            gdf = gdf.rename(columns={'CLUSTER': 'DHSCLUST'})
+        gdf['DHSCLUST'] = gdf['DHSCLUST'].astype(int)
+        print(f"    GPS EAs: {len(gdf)}")
+
+        gps2  = pd.read_parquet(OUT_DIR / f'wave_gps_cluster_{wave}.parquet')
+        feat2 = pd.read_parquet(OUT_DIR / f'wave_features_{wave}.parquet')
+        combined = feat2.copy()
+        combined['v001_int'] = gps2['v001_int'].values
+        del feat2, gps2; gc.collect()
+
+        ea_clust = (combined.groupby('v001_int')['cluster']
+                             .agg(lambda x: x.mode().iloc[0])
+                             .reset_index()
+                             .rename(columns={'v001_int':'DHSCLUST',
+                                               'cluster':'modal_cluster'}))
+        ea_stats = combined.groupby('v001_int').agg(
+            anc_mean   =('anc_visits','mean'),
+            no_elec_pct=('no_elec',   'mean'),
+            water_pct  =('water_unprot','mean'),
+            floor_pct  =('nat_floor',  'mean'),
+        ).reset_index().rename(columns={'v001_int':'DHSCLUST'})
+        for c in ['no_elec_pct','water_pct','floor_pct']:
+            ea_stats[c] *= 100
+        del combined; gc.collect()
+
+        merged = gdf.merge(ea_clust, on='DHSCLUST', how='left')
+        merged = merged.merge(ea_stats, on='DHSCLUST', how='left')
+        merged['wave'] = wave
+        merged = merged[(merged['LATNUM'].abs() > 0.01) |
+                        (merged['LONGNUM'].abs() > 0.01)]
+        del gdf, ea_clust, ea_stats; gc.collect()
+        print(f"    Valid EAs: {len(merged)}")
+
+        slim = merged[['DHSCLUST','LATNUM','LONGNUM',
+                        'modal_cluster','anc_mean','no_elec_pct']].copy()
+        slim['wave'] = wave
+        spatial_key[wave] = slim
+
+        valid = merged.dropna(subset=['anc_mean','no_elec_pct'])
+        if len(valid) >= 15:
+            try:
+                W, S0 = _knn_weights(valid['LONGNUM'].values,
+                                     valid['LATNUM'].values, k=5)
+                mi_anc  = global_moran(valid['anc_mean'].values,   W, S0)
+                mi_elec = global_moran(valid['no_elec_pct'].values, W, S0)
+                moran_rows.append({
+                    'wave'        : wave,
+                    'wave_label'  : WAVE_LABEL[wave],
+                    'n_ea'        : len(valid),
+                    'moran_i_anc' : mi_anc['I'],  'p_anc' : mi_anc['p_sim'],
+                    'z_anc'       : mi_anc['z_sim'],
+                    'moran_i_elec': mi_elec['I'], 'p_elec': mi_elec['p_sim'],
+                    'z_elec'      : mi_elec['z_sim'],
+                })
+                print(f"    Moran's I (ANC) ={mi_anc['I']:.4f} "
+                      f"p={mi_anc['p_sim']:.4f}")
+                print(f"    Moran's I (Elec)={mi_elec['I']:.4f} "
+                      f"p={mi_elec['p_sim']:.4f}")
+
+                Is, p_sim, quad = local_moran(
+                    valid['anc_mean'].values, W, n_perm=199)
+                sig     = p_sim < 0.05
+                hotspot = np.where(sig&(quad=='HH'),'High-ANC hotspot',
+                          np.where(sig&(quad=='LL'),'Low-ANC coldspot',
+                                   'Not significant'))
+                lisa_df = valid[['DHSCLUST','LATNUM','LONGNUM']].copy()
+                lisa_df['Is']      = Is
+                lisa_df['p_sim']   = p_sim
+                lisa_df['quad']    = quad
+                lisa_df['sig']     = sig
+                lisa_df['hotspot'] = hotspot
+                lisa_df['wave']    = wave
+                lisa_df.to_csv(
+                    OUT_DIR / f'lisa_hotspots_{wave}.csv', index=False)
+                print(f"    LISA: {sig.sum()} sig EAs  "
+                      f"({(hotspot=='High-ANC hotspot').sum()} hotspots  "
+                      f"{(hotspot=='Low-ANC coldspot').sum()} coldspots)")
+                del W, S0, Is, p_sim, quad, sig, hotspot, lisa_df
+                gc.collect()
+            except Exception as e:
+                print(f"    WARNING — spatial stats: {e}")
+
+        try:
+            _folium_map(merged, wave)
+        except Exception as e:
+            print(f"    WARNING — folium: {e}")
+
+        del merged, valid; gc.collect()
+
+    if moran_rows:
+        pd.DataFrame(moran_rows).to_csv(
+            OUT_DIR / 'moran_results.csv', index=False)
+        print("\n  Saved: moran_results.csv")
+
+    if 2011 in spatial_key and 2022 in spatial_key:
+        _spatial_shift(spatial_key[2011], spatial_key[2022])
+
+    _static_maps(spatial_key, waves)
+    _change_map()
+    if moran_rows:
+        _moran_trend(pd.DataFrame(moran_rows))
+
+    del spatial_key; gc.collect()
+    return moran_rows
+
+
+def _fig_pooled_heatmap(prof):
+    heat_vars = ['anc_mean','bmi_mean','parity','rural_pct','no_ed_pct',
+                 'no_facility_pct','water_unprot_pct','no_elec_pct',
+                 'nat_floor_pct','poorest_pct']
+    hd = prof.set_index('cluster')[heat_vars].T
+    z  = hd.apply(lambda r: (r - r.mean()) / (r.std() + 1e-9), axis=1)
+    fig, ax = plt.subplots(figsize=(16, 6))
+    im = ax.imshow(z.values, aspect='auto', cmap='RdYlGn_r',
+                   vmin=-2.5, vmax=2.5)
+    ax.set_xticks(range(N_CLUSTERS))
+    ax.set_xticklabels([f'C{c}' for c in range(1, N_CLUSTERS+1)], fontsize=10)
+    ax.set_yticks(range(len(heat_vars)))
+    ax.set_yticklabels(heat_vars, fontsize=10)
+    plt.colorbar(im, ax=ax, label='Z-score')
+    ax.set_title(f'Pooled SOM — cluster profiles (k={N_CLUSTERS}, 2011–2022)',
+                 fontsize=13)
     plt.tight_layout()
-    plt.savefig('/kaggle/working/Fig5_DivisionDistribution.png', dpi=300, bbox_inches='tight')
-    plt.close()
-    print("  ✓ Fig5_DivisionDistribution.png")
+    fig.savefig(FIG_DIR / 'pillar1_pooled_heatmap.png', dpi=300)
+    plt.close(fig)
+    print("  Figure: pillar1_pooled_heatmap.png")
 
-    # Division heatmap
-    fig, ax = plt.subplots(figsize=(13, 6))
-    sns.heatmap(div_crosstab, annot=True, fmt='.1f', cmap='YlGnBu',
-                cbar_kws={'label': 'Percentage (%)'}, linewidths=0.5, ax=ax)
-    ax.set_title('Figure 6: Division–Cluster Distribution Heatmap', fontsize=12, fontweight='bold')
-    ax.set_xlabel('Cluster'); ax.set_ylabel('Division')
+
+def _fig_pillar2(waves, sils_):
+    wave_lbls = [WAVE_LABEL[w] for w in waves]
+    dep, adq  = [], []
+    for wave in waves:
+        prof = pd.read_csv(OUT_DIR / f'wave_som_profiles_{wave}.csv')
+        prof = prof.dropna(subset=['anc_mean'])
+        dep.append(prof['anc_mean'].min())
+        adq.append(prof['anc_mean'].max())
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+    axes[0].plot(wave_lbls, dep, 'o-', color='#d62728', lw=2, ms=8,
+                 label='Most deprived cluster')
+    axes[0].plot(wave_lbls, adq, 's-', color='#2ca02c', lw=2, ms=8,
+                 label='Least deprived cluster')
+    axes[0].axhline(4, color='navy', ls='--', lw=1.2, label='WHO 4+ threshold')
+    axes[0].set_ylabel('Mean ANC visits')
+    axes[0].set_title('ANC range across waves')
+    axes[0].legend(); axes[0].grid(alpha=0.3)
+    axes[1].bar(wave_lbls, [sils_[w] for w in waves],
+                color='steelblue', alpha=0.8)
+    axes[1].set_ylabel('Silhouette'); axes[1].set_ylim(0, 0.5)
+    axes[1].set_title(f'SOM quality (k={N_CLUSTERS}) per wave')
+    axes[1].grid(alpha=0.3, axis='y')
+    plt.suptitle('Pillar 2 — Longitudinal SOM tracking', fontsize=13,
+                 fontweight='bold')
     plt.tight_layout()
-    plt.savefig('/kaggle/working/Fig6_DivisionHeatmap.png', dpi=300, bbox_inches='tight')
-    plt.close()
-    print("  ✓ Fig6_DivisionHeatmap.png")
+    fig.savefig(FIG_DIR / 'pillar2_longitudinal_trends.png', dpi=300)
+    plt.close(fig)
+    print("  Figure: pillar2_longitudinal_trends.png")
 
-# ============================================================================
-# FIGURE 7 — Wealth quintile distribution
-# ============================================================================
-if 'wealth_quintile' in df.columns:
-    wealth_order   = ['Poorest', 'Poorer', 'Middle', 'Richer', 'Richest']
-    wealth_crosstab = (pd.crosstab(df['wealth_quintile'], df['cluster'],
-                                   values=df['weight'], aggfunc='sum',
-                                   normalize='columns') * 100)
-    wealth_crosstab = wealth_crosstab.reindex(wealth_order)
-    wealth_crosstab.to_csv('/kaggle/working/wealth_distribution_corrected.csv')
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 7))
-    fig.suptitle('Figure 7: Wealth Quintile Distribution by Cluster', fontsize=14, fontweight='bold')
-
-    wealth_crosstab.T.plot(kind='bar', stacked=True, ax=ax1,
-                           color=['#d73027', '#fc8d59', '#fee090', '#91bfdb', '#4575b4'])
-    ax1.set_title('(a) Stacked Bar Chart'); ax1.set_xlabel('Cluster'); ax1.set_ylabel('Percentage (%)')
-    ax1.set_xticklabels([f'C{i}' for i in range(1, N_CLUSTERS + 1)], rotation=0)
-    ax1.legend(title='Wealth Quintile', bbox_to_anchor=(1.05, 1), loc='upper left')
-    ax1.grid(axis='y', alpha=0.3)
-
-    sns.heatmap(wealth_crosstab, annot=True, fmt='.1f', cmap='RdYlGn_r',
-                cbar_kws={'label': '%'}, linewidths=0.5, ax=ax2)
-    ax2.set_title('(b) Heatmap'); ax2.set_xlabel('Cluster'); ax2.set_ylabel('Wealth Quintile')
+def _fig_ari_heatmap(waves, ari_mat):
+    fig, ax = plt.subplots(figsize=(6, 5))
+    vals = ari_mat.values.astype(float)
+    im   = ax.imshow(vals, cmap='YlOrRd', vmin=0, vmax=1)
+    ax.set_xticks(range(len(waves)))
+    ax.set_xticklabels([WAVE_LABEL[w] for w in waves])
+    ax.set_yticks(range(len(waves)))
+    ax.set_yticklabels([WAVE_LABEL[w] for w in waves])
+    for i in range(len(waves)):
+        for j in range(len(waves)):
+            ax.text(j, i, f'{vals[i,j]:.2f}', ha='center', va='center',
+                    fontsize=11,
+                    color='white' if vals[i,j] > 0.6 else 'black')
+    plt.colorbar(im, ax=ax, label='Adjusted Rand Index')
+    ax.set_title('Prototype ARI — cross-wave stability')
     plt.tight_layout()
-    plt.savefig('/kaggle/working/Fig7_WealthDistribution.png', dpi=300, bbox_inches='tight')
-    plt.close()
-    print("  ✓ Fig7_WealthDistribution.png")
+    fig.savefig(FIG_DIR / 'pillar2_ari_heatmap.png', dpi=300)
+    plt.close(fig)
+    print("  Figure: pillar2_ari_heatmap.png")
 
-# ============================================================================
-# FIGURE 8 — Education distribution
-# ============================================================================
-if 'education_label' in df.columns:
-    educ_order   = ['No Education', 'Primary', 'Secondary', 'Higher']
-    educ_crosstab = (pd.crosstab(df['education_label'], df['cluster'],
-                                 values=df['weight'], aggfunc='sum',
-                                 normalize='columns') * 100)
-    educ_crosstab = educ_crosstab.reindex(educ_order)
-    educ_crosstab.to_csv('/kaggle/working/education_distribution_corrected.csv')
 
-    fig, ax = plt.subplots(figsize=(14, 7))
-    educ_crosstab.T.plot(kind='bar', stacked=True, ax=ax,
-                         color=['#d73027', '#fc8d59', '#91bfdb', '#4575b4'])
-    ax.set_title('Figure 8: Education Level Distribution by Cluster', fontsize=14, fontweight='bold')
-    ax.set_xlabel('Cluster'); ax.set_ylabel('Percentage (%)')
-    ax.set_xticklabels([f'C{i}' for i in range(1, N_CLUSTERS + 1)], rotation=0)
-    ax.legend(title='Education Level', bbox_to_anchor=(1.05, 1), loc='upper left')
-    ax.grid(axis='y', alpha=0.3)
+def _folium_map(merged, wave):
+    valid = merged.dropna(subset=['modal_cluster','LATNUM','LONGNUM'])
+    if len(valid) == 0:
+        return
+    m    = folium.Map(location=[23.7, 90.4], zoom_start=7,
+                      tiles='CartoDB positron')
+    cmap = plt.cm.get_cmap('tab20', N_CLUSTERS)
+    for _, row in valid.iterrows():
+        c     = int(row['modal_cluster'])
+        color = mcolors.rgb2hex(cmap(c - 1)[:3])
+        folium.CircleMarker(
+            location=[row['LATNUM'], row['LONGNUM']],
+            radius=6, color=color, fill=True,
+            fill_color=color, fill_opacity=0.75,
+            tooltip=folium.Tooltip(
+                f"<b>EA {int(row['DHSCLUST'])}</b><br>"
+                f"Cluster: C{c}<br>"
+                f"ANC: {row.get('anc_mean',float('nan')):.1f}<br>"
+                f"No elec: {row.get('no_elec_pct',float('nan')):.1f}%",
+                sticky=True)
+        ).add_to(m)
+    leg = ('<div style="position:fixed;bottom:30px;left:30px;z-index:1000;'
+           'background:white;padding:10px;border:1px solid grey;'
+           'border-radius:5px;font-size:11px">'
+           f'<b>BDHS {WAVE_LABEL[wave]}</b><br>')
+    for c in range(1, N_CLUSTERS + 1):
+        col = mcolors.rgb2hex(cmap(c - 1)[:3])
+        leg += (f'<span style="background:{col};display:inline-block;'
+                f'width:10px;height:10px;margin-right:3px"></span>C{c}<br>')
+    leg += '</div>'
+    m.get_root().html.add_child(folium.Element(leg))
+    m.save(str(OUT_DIR / f'spatial_cluster_map_{wave}.html'))
+    print(f"    Saved: spatial_cluster_map_{wave}.html")
+
+
+def _spatial_shift(g11, g22):
+    rad11 = np.deg2rad(g11[['LATNUM','LONGNUM']].values)
+    rad22 = np.deg2rad(g22[['LATNUM','LONGNUM']].values)
+    bt    = BallTree(rad11, metric='haversine')
+    dist, idx = bt.query(rad22, k=1)
+    shift = g22.copy()
+    shift['anc_2011']    = g11.iloc[idx[:,0]]['anc_mean'].values
+    shift['elec_2011']   = g11.iloc[idx[:,0]]['no_elec_pct'].values
+    shift['cluster_2011']= g11.iloc[idx[:,0]]['modal_cluster'].values
+    shift['dist_km']     = dist[:,0] * 6371
+    shift['anc_change']  = shift['anc_mean']    - shift['anc_2011']
+    shift['elec_change'] = shift['no_elec_pct'] - shift['elec_2011']
+    shift.to_csv(OUT_DIR / 'archetype_shift_2011_2022.csv', index=False)
+    print(f"\n  Saved: archetype_shift_2011_2022.csv")
+    print(f"  ANC change: mean Δ={shift['anc_change'].mean():.2f}  "
+          f"% EAs improved={100*(shift['anc_change']>0).mean():.1f}%")
+    print(f"  Elec change: mean Δ={shift['elec_change'].mean():.2f} pp  "
+          f"% EAs improved={100*(shift['elec_change']<0).mean():.1f}%")
+
+
+def _static_maps(spatial_key, waves):
+    fig, axes = plt.subplots(2, 2, figsize=(16, 14))
+    axes = axes.flatten()
+    cmap = ListedColormap(TAB20[:N_CLUSTERS])
+    for i, wave in enumerate(waves):
+        ax = axes[i]
+        if wave not in spatial_key:
+            ax.set_title(f'{WAVE_LABEL[wave]} (no data)'); continue
+        gdf = spatial_key[wave].dropna(subset=['modal_cluster'])
+        ax.scatter(gdf['LONGNUM'], gdf['LATNUM'],
+                   c=gdf['modal_cluster'].astype(int) - 1,
+                   cmap=cmap, vmin=0, vmax=N_CLUSTERS-1,
+                   s=30, alpha=0.85, lw=0.3, edgecolors='white')
+        ax.set_title(f'BDHS {WAVE_LABEL[wave]} — vulnerability archetype',
+                     fontsize=11)
+        ax.set_xlabel('Longitude'); ax.set_ylabel('Latitude')
+        ax.set_aspect('equal'); ax.grid(alpha=0.2)
+    patches = [mpatches.Patch(color=TAB20[c], label=f'C{c+1}')
+               for c in range(N_CLUSTERS)]
+    fig.legend(handles=patches, loc='lower center', ncol=6, fontsize=9,
+               title='Cluster', bbox_to_anchor=(0.5, 0.005))
+    plt.suptitle('Pillar 3 — Spatial distribution of vulnerability archetypes '
+                 '(2011–2022)', fontsize=13, fontweight='bold', y=1.01)
+    plt.tight_layout(rect=[0, 0.06, 1, 1])
+    fig.savefig(FIG_DIR / 'pillar3_spatial_maps.png',
+                dpi=300, bbox_inches='tight')
+    plt.close(fig)
+    print("  Figure: pillar3_spatial_maps.png")
+
+
+def _change_map():
+    fp = OUT_DIR / 'archetype_shift_2011_2022.csv'
+    if not fp.exists():
+        return
+    shift = pd.read_csv(fp).dropna(subset=['anc_change','LATNUM','LONGNUM'])
+    if len(shift) == 0:
+        return
+    fig, axes = plt.subplots(1, 2, figsize=(16, 7))
+    v0  = max(abs(np.nanquantile(shift['anc_change'], [0.05, 0.95]))) + .1
+    sc0 = axes[0].scatter(shift['LONGNUM'], shift['LATNUM'],
+                           c=shift['anc_change'], cmap='RdYlGn',
+                           vmin=-v0, vmax=v0, s=35, alpha=0.85,
+                           edgecolors='white', lw=0.3)
+    plt.colorbar(sc0, ax=axes[0], label='Δ ANC visits (2022−2011)')
+    axes[0].set_title('ANC change per EA (2011→2022)', fontsize=11)
+    axes[0].set_xlabel('Longitude'); axes[0].set_ylabel('Latitude')
+    axes[0].grid(alpha=0.2)
+    v1  = max(abs(np.nanquantile(shift['elec_change'], [0.05, 0.95]))) + .1
+    sc1 = axes[1].scatter(shift['LONGNUM'], shift['LATNUM'],
+                           c=shift['elec_change'], cmap='RdYlGn_r',
+                           vmin=-v1, vmax=v1, s=35, alpha=0.85,
+                           edgecolors='white', lw=0.3)
+    plt.colorbar(sc1, ax=axes[1],
+                 label='Δ no-electricity % (negative = improved)')
+    axes[1].set_title('Electricity deprivation change (2011→2022)', fontsize=11)
+    axes[1].set_xlabel('Longitude'); axes[1].grid(alpha=0.2)
+    plt.suptitle('Pillar 3 — Spatial change in maternal vulnerability',
+                 fontsize=13, fontweight='bold')
     plt.tight_layout()
-    plt.savefig('/kaggle/working/Fig8_EducationDistribution.png', dpi=300, bbox_inches='tight')
-    plt.close()
-    educ_crosstab.to_csv('/kaggle/working/education_distribution_corrected.csv')
-    print("  ✓ Fig8_EducationDistribution.png")
+    fig.savefig(FIG_DIR / 'pillar3_change_map.png', dpi=300,
+                bbox_inches='tight')
+    plt.close(fig)
+    print("  Figure: pillar3_change_map.png")
 
-# ============================================================================
-# FIGURE 9 — Comprehensive standardised heatmap
-# ============================================================================
-comp_vars = ['ANC_mean', 'BMI_mean', 'Parity_mean', 'Age_mean',
-             'SecPlus_%', 'ModContracept_%', 'NoFacility_%',
-             'UnimpSan_%', 'UnprotWater_%', 'NoElec_%', 'NatFloor_%', 'Rural_%']
-comp_data = profile_df[['Cluster'] + comp_vars].set_index('Cluster')
-comp_z    = (comp_data - comp_data.mean()) / comp_data.std()
 
-row_labels = ['ANC Visits', 'BMI', 'Parity', 'Age',
-              'Secondary+ Educ.', 'Modern Contracept.',
-              'Open Defecation\n(hv205=31)',
-              'Unimproved\nSanitation',
-              'Unprotected Water',
-              'No Electricity\n(hv206=0)',
-              'Natural Floor\n(hv213)',
-              'Rural Residence']
-
-fig, ax = plt.subplots(figsize=(14, 9))
-im = sns.heatmap(comp_z.T, cmap='RdYlGn', center=0, annot=True, fmt='.2f',
-                 cbar_kws={'label': 'Z-Score'}, linewidths=0.5, ax=ax,
-                 yticklabels=row_labels)
-ax.set_title(
-    'Figure 9: Comprehensive Cluster Comparison (Standardized)\n'
-    'WASH variables use corrected DHS codes',
-    fontsize=12, fontweight='bold')
-ax.set_xlabel('Cluster'); ax.set_ylabel('Indicator')
-plt.tight_layout()
-plt.savefig('/kaggle/working/Fig9_ComprehensiveHeatmap.png', dpi=300, bbox_inches='tight')
-plt.close()
-print("  ✓ Fig9_ComprehensiveHeatmap.png")
-
-# ============================================================================
-# FIGURE 10 — Cluster validation: multi-metric across k values
-# ============================================================================
-fig, axes = plt.subplots(1, 3, figsize=(16, 5))
-fig.suptitle('Figure 10: Cluster Validation Metrics (k = 8 to 15)', fontsize=14, fontweight='bold')
-
-k_vals = list(val_results.keys())
-sils   = [val_results[k]['sil'] for k in k_vals]
-dbs    = [val_results[k]['db']  for k in k_vals]
-chs    = [val_results[k]['ch']  for k in k_vals]
-
-axes[0].plot(k_vals, sils, 'bo-', lw=2)
-axes[0].axvline(N_CLUSTERS, color='red', ls='--', label=f'Selected k={N_CLUSTERS}')
-axes[0].set_title('Silhouette Score\n(higher = better)')
-axes[0].set_xlabel('k'); axes[0].set_ylabel('Score')
-axes[0].legend(); axes[0].grid(alpha=0.3)
-
-axes[1].plot(k_vals, dbs, 'gs-', lw=2)
-axes[1].axvline(N_CLUSTERS, color='red', ls='--', label=f'Selected k={N_CLUSTERS}')
-axes[1].set_title('Davies–Bouldin Index\n(lower = better)')
-axes[1].set_xlabel('k'); axes[1].set_ylabel('Score')
-axes[1].legend(); axes[1].grid(alpha=0.3)
-
-axes[2].plot(k_vals, chs, 'r^-', lw=2)
-axes[2].axvline(N_CLUSTERS, color='red', ls='--', label=f'Selected k={N_CLUSTERS}')
-axes[2].set_title('Calinski–Harabasz Score\n(higher = better)')
-axes[2].set_xlabel('k'); axes[2].set_ylabel('Score')
-axes[2].legend(); axes[2].grid(alpha=0.3)
-
-plt.tight_layout()
-plt.savefig('/kaggle/working/Fig10_ValidationMetrics.png', dpi=300, bbox_inches='tight')
-plt.close()
-print("  ✓ Fig10_ValidationMetrics.png")
-
-# ============================================================================
-# FIGURE 11 — ANC distribution by division (box plots)
-# ============================================================================
-if 'division_name' in df.columns:
-    div_order_plot = [DIVISION_NAMES[i] for i in sorted(DIVISION_NAMES)]
-    valid_divs = [d for d in div_order_plot if d in df['division_name'].unique()]
-    fig, ax = plt.subplots(figsize=(14, 6))
-    data_by_div = [df.loc[df['division_name'] == d, 'anc_visits'].dropna().values for d in valid_divs]
-    bp = ax.boxplot(data_by_div, labels=valid_divs, patch_artist=True, notch=False)
-    div_colors = plt.cm.Set2(np.linspace(0, 1, len(valid_divs)))
-    for patch, col in zip(bp['boxes'], div_colors):
-        patch.set_facecolor(col)
-    ax.axhline(4, color='red', ls='--', lw=1.5, label='WHO 4+ visits')
-    ax.set_title('Figure 11: ANC Visits Distribution by Division', fontsize=13, fontweight='bold')
-    ax.set_xlabel('Division'); ax.set_ylabel('ANC Visits')
-    ax.legend(); ax.grid(axis='y', alpha=0.3)
+def _moran_trend(df):
+    fig, ax = plt.subplots(figsize=(9, 5))
+    ax.plot(df['wave_label'], df['moran_i_anc'], 'o-',
+            color='#1f77b4', lw=2, ms=8, label="Moran's I — ANC visits")
+    ax.plot(df['wave_label'], df['moran_i_elec'], 's--',
+            color='#d62728', lw=2, ms=8, label="Moran's I — No electricity")
+    ax.axhline(0, color='grey', lw=0.8, ls=':')
+    ax.set_ylabel("Moran's I"); ax.set_xlabel('Survey wave')
+    ax.set_title("Spatial autocorrelation trend 2011–2022")
+    ax.legend(); ax.grid(alpha=0.3)
     plt.tight_layout()
-    plt.savefig('/kaggle/working/Fig11_ANC_by_Division.png', dpi=300, bbox_inches='tight')
-    plt.close()
-    print("  ✓ Fig11_ANC_by_Division.png")
+    fig.savefig(FIG_DIR / 'pillar3_moran_trend.png', dpi=300)
+    plt.close(fig)
+    print("  Figure: pillar3_moran_trend.png")
 
-# ============================================================================
-# DIVISION SUMMARY TABLE
-# ============================================================================
-div_summary_rows = []
-for div in [DIVISION_NAMES[i] for i in sorted(DIVISION_NAMES)]:
-    cd = df[df['division_name'] == div] if 'division_name' in df.columns else pd.DataFrame()
-    if len(cd) == 0:
-        continue
-    w = cd['weight']
-    div_summary_rows.append({
-        'Division':       div,
-        'N':              len(cd),
-        'ANC_mean':       round(w_mean(cd['anc_visits'], w), 2),
-        'BMI_mean':       round(w_mean(cd['bmi'], w), 1),
-        'Parity_mean':    round(w_mean(cd['parity'], w), 2),
-        'OpenDefec_%':    round(w_pct(cd['no_facility'] == 1, w), 2),
-        'UnimpSan_%':     round(w_pct(cd['unimproved_san'] == 1, w), 2),
-        'UnprotWater_%':  round(w_pct(cd['water_unprot'] == 1, w), 2),
-        'NoElec_%':       round(w_pct(cd['no_elec'] == 1, w), 2),
-        'NatFloor_%':     round(w_pct(cd['nat_floor'] == 1, w), 1),
-        'Rural_%':        round(w_pct(cd['rural'] == 1, w), 1),
-    })
-div_summary_df = pd.DataFrame(div_summary_rows)
-div_summary_df.to_csv('/kaggle/working/division_summary_corrected.csv', index=False)
-print("\n  ✓ Saved: division_summary_corrected.csv")
 
-# ============================================================================
-# CLUSTER ASSIGNMENTS
-# ============================================================================
-df[['hhid', 'cluster', 'weight', 'division_name']].to_csv(
-    '/kaggle/working/cluster_assignments_corrected.csv', index=False)
-print("  ✓ Saved: cluster_assignments_corrected.csv")
+def verify_paths():
+    print("Verifying input file paths …")
+    ok = True
+    for wave, files in PATHS.items():
+        for key, path in files.items():
+            exists = Path(path).exists()
+            print(f"  {WAVE_LABEL[wave]} {key}: "
+                  f"{'✓' if exists else '✗ MISSING'}  {path}")
+            if not exists:
+                ok = False
+    if not ok:
+        raise FileNotFoundError(
+            "\nRun:  !find /kaggle/input -name '*.SAV' | head -20")
+    print("All paths verified ✓\n")
 
-# ============================================================================
-# FINAL SUMMARY
-# ============================================================================
-print("\n" + "=" * 80)
-print("✅ CORRECTED ANALYSIS COMPLETE")
-print("=" * 80)
-print(f"  Sample:             {len(df):,} women aged 15–49")
-print(f"  SOM grid:           {SOM_ROWS}×{SOM_COLS}, sigma={SOM_SIGMA}, lr={SOM_LR}")
-print(f"  Epochs:             {SOM_EPOCHS}")
-print(f"  Features:           {X.shape[1]}")
-print(f"  QE:                 {qe:.4f}")
-print(f"  TE:                 {te:.4f} ({100*te:.1f}%)")
-print(f"  Silhouette (k=12):  {sil_final:.4f}")
-print()
-print("  VARIABLE CORRECTIONS APPLIED:")
-print("  [TOILET]  hv205==31 (open defecation)  ← was hv206==0 (electricity)")
-print("  [ELEC]    hv206==0  (no electricity)   ← was hv246 (livestock)")
-print("  [FLOOR]   hv213∈10-19 (natural floor)  ← was hv244 (agricultural land)")
-print("  [WEALTH]  hv271 (continuous score)     ← was hv270 (quintile category)")
-print("  [WATER]   code 43 = surface water, NOT tanker truck; tanker=61/62=IMPROVED")
-print("  [ANC]     83% missingness correct (DHS-8 2-yr birth window)")
-print()
-print("  📄 CSV FILES:")
-for f_name in ['cluster_profiles_corrected.csv', 'cluster_assignments_corrected.csv',
-               'division_distribution_corrected.csv', 'wealth_distribution_corrected.csv',
-               'education_distribution_corrected.csv', 'division_summary_corrected.csv']:
-    print(f"    {f_name}")
-print()
-print("  📊 FIGURES:")
-for fig_name in [
-    'Table1_ClusterProfiles_Corrected.png',
-    'Fig1_ClusterSize.png',
-    'Fig2_MaternalHealthIndicators.png',
-    'Fig3_WASH_Indicators.png     ← corrected hv205/hv206/hv213',
-    'Fig4_WASH_Heatmap.png        ← corrected labels',
-    'Fig5_DivisionDistribution.png',
-    'Fig6_DivisionHeatmap.png',
-    'Fig7_WealthDistribution.png',
-    'Fig8_EducationDistribution.png',
-    'Fig9_ComprehensiveHeatmap.png← corrected WASH rows',
-    'Fig10_ValidationMetrics.png  ← 3 metrics: sil/DB/CH',
-    'Fig11_ANC_by_Division.png',
-]:
-    print(f"    {fig_name}")
-print("=" * 80)
 
-print("\n  CLUSTER PROFILES SUMMARY:")
-print(profile_df[['Cluster', 'N', 'Freq_%', 'ANC_mean', 'BMI_mean',
-                  'NoFacility_%', 'UnimpSan_%', 'NoElec_%', 'NatFloor_%',
-                  'Rural_%', 'Top_Division']].to_string(index=False))
-print("=" * 80)
+def main():
+    print("="*70)
+    print("BDHS 2011–2022  MULTI-WAVE SOM  — THREE-PILLAR FRAMEWORK")
+    print("Memory-safe: usecols + sequential waves + parquet checkpoints")
+    print("="*70)
+
+    verify_paths()
+    waves = [2011, 2014, 2018, 2022]
+
+    print("\n[1/4] Pillar 2 — Per-wave SOMs (sequential, memory-safe) …")
+    sils_, ari_mat = run_pillar2(waves)
+
+    print("\n[2/4] Pillar 1 — Pooled cross-wave SOM …")
+    pooled_sil = run_pillar1(waves)
+
+    print("\n[3/4] Bootstrap stability …")
+    run_bootstrap(waves)
+
+    print("\n[4/4] Pillar 3 — Geospatial mapping …")
+    moran_rows = run_pillar3(waves)
+
+    print("\n" + "="*70)
+    print("COMPLETE — /kaggle/working/")
+    print("="*70)
+    for line in [
+        "Pillar 1: pooled_som_profiles.csv",
+        "          pooled_archetype_persistence.csv",
+        "          pooled_cluster_wave_composition.csv",
+        "          figures/pillar1_pooled_heatmap.png",
+        "Pillar 2: wave_som_profiles_{2011,2014,2018,2022}.csv",
+        "          longitudinal_ari_matrix.csv",
+        "          archetype_size_trends.csv",
+        "          bootstrap_ari_scores.csv",
+        "          figures/pillar2_longitudinal_trends.png",
+        "          figures/pillar2_ari_heatmap.png",
+        "Pillar 3: spatial_cluster_map_{2011,2014,2018,2022}.html",
+        "          moran_results.csv",
+        "          lisa_hotspots_{2011,2014,2018,2022}.csv",
+        "          archetype_shift_2011_2022.csv",
+        "          figures/pillar3_spatial_maps.png",
+        "          figures/pillar3_change_map.png",
+        "          figures/pillar3_moran_trend.png",
+    ]:
+        print(f"  {line}")
+
+
+if __name__ == '__main__':
+    main()
